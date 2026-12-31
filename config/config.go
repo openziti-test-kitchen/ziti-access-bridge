@@ -44,6 +44,9 @@ type File struct {
 	// OpenZiti Identity. It defaults to email.
 	IdentityClaim string `yaml:"identityClaim"`
 
+	// BrowserSSH replaces the embedded tunnel with a dedicated loopback listener.
+	BrowserSSH *BrowserSSH `yaml:"browserSSH,omitempty"`
+
 	// Pool bounds each requester's OpenZiti SDK context.
 	Pool Pool `yaml:"pool"`
 
@@ -58,6 +61,14 @@ type File struct {
 
 	// Path is the absolute path the File was loaded from. Load sets it.
 	Path string `yaml:"-"`
+}
+
+// BrowserSSH pins one public hostname to one existing raw SSH service. The
+// caller cannot supply a target host, port or service in the upgrade request.
+type BrowserSSH struct {
+	Port     uint16 `yaml:"port"`
+	Hostname string `yaml:"hostname"`
+	Service  string `yaml:"service"`
 }
 
 // Cloudflare holds the Cloudflare Access and Cloudflare Tunnel settings.
@@ -130,6 +141,14 @@ func (f *File) Validate() error {
 	}
 	if len(f.Cloudflare.AUDTags) == 0 {
 		return errors.New("cloudflare.audTags needs at least one aud tag")
+	}
+	if ssh := f.BrowserSSH; ssh != nil {
+		if ssh.Port == 0 || strings.TrimSpace(ssh.Service) == "" || ssh.Hostname == "" || strings.ContainsAny(ssh.Hostname, "*:/@ \t\r\n") {
+			return errors.New("browserSSH requires a nonzero port, exact hostname and service")
+		}
+		if f.Cloudflare.TunnelTokenFile != "" {
+			return errors.New("browserSSH uses external cloudflared; remove cloudflare.tunnelTokenFile")
+		}
 	}
 	return nil
 }

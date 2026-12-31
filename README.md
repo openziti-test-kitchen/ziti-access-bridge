@@ -3,7 +3,7 @@
 Ziti Access Bridge (ZAB) carries Cloudflare Access traffic onto an OpenZiti overlay network.
 
 Cloudflare Access owns the public hostname, the identity provider login, and the access
-policy. ZAB owns the last hop. It runs an embedded Cloudflare Tunnel, verifies the Cloudflare
+policy. ZAB owns the last hop. By default it runs an embedded Cloudflare Tunnel, verifies the Cloudflare
 Access JWT on every request, authenticates the requester to OpenZiti with that same JWT
 through an External JWT Signer, and proxies the request over the OpenZiti service that serves
 the requested hostname and path. Every request travels as the original requester, mapped to
@@ -11,6 +11,11 @@ an OpenZiti identity. Service Policy, logging, and metrics are therefore all per
 ZAB's own OpenZiti identity
 trusts and discovers the controllers and administers the ZAB config types. It does not carry
 service traffic.
+
+For **browser-rendered SSH**, see [the dedicated loopback listener](docs/browser-ssh.md).
+An external cloudflared forwards the upgrade to ZAB, which dials an existing SSH service
+as the requester and unwraps binary WebSocket messages before sending them over Ziti.
+No WebSocket adapter is needed at the SSH server.
 
 ## Architecture
 

@@ -36,7 +36,7 @@ type RunOptions struct {
 // ZAB's own OpenZiti identity and the endpoint file, authenticates as that identity to keep
 // the endpoint file current, builds the Cloudflare Access Verifier, the per-requester
 // OpenZiti context Pool, and the Bridge, serves metrics when cfg asks for them, and runs the
-// embedded Cloudflare Tunnel with the Bridge as its origin. It blocks and returns nil when
+// embedded tunnel or the explicitly configured browser SSH listener. It blocks and returns nil when
 // ctx is cancelled.
 func Run(ctx context.Context, cfg *config.File, opts RunOptions) error {
 	if err := cfg.Validate(); err != nil {
@@ -46,9 +46,13 @@ func Run(ctx context.Context, cfg *config.File, opts RunOptions) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	token, err := cftunnel.LoadToken(cfg.Cloudflare.TunnelTokenFile)
-	if err != nil {
-		return err
+	var token string
+	if cfg.BrowserSSH == nil {
+		var err error
+		token, err = cftunnel.LoadToken(cfg.Cloudflare.TunnelTokenFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	id, err := identity.LoadIdentity(cfg.Identity)
@@ -120,7 +124,16 @@ func Run(ctx context.Context, cfg *config.File, opts RunOptions) error {
 		return fmt.Errorf("zab identity could not authenticate to openziti: %w", err)
 	}
 
-	go pool.Run(ctx)
+	// SSH handlers may still be authenticating when the listener closes.
+	// Keep the reaper running until the listener drains, then join it.
+	if cfg.BrowserSSH != nil {
+		poolCtx, stopPool := context.WithCancel(context.WithoutCancel(ctx))
+		done := make(chan struct{})
+		go func() { defer close(done); pool.Run(poolCtx) }()
+		defer func() { stopPool(); <-done }()
+	} else {
+		go pool.Run(ctx)
+	}
 
 	src := &runStatus{
 		version:   opts.Version,
@@ -148,6 +161,10 @@ func Run(ctx context.Context, cfg *config.File, opts RunOptions) error {
 		"controllers": known.Controllers,
 		"teamDomain":  cfg.Cloudflare.TeamDomain,
 	}).Info("starting ziti access bridge")
+
+	if cfg.BrowserSSH != nil {
+		return bridge.listenSSH(ctx, *cfg.BrowserSSH)
+	}
 
 	err = cftunnel.Run(ctx, cftunnel.Options{
 		Token:   token,

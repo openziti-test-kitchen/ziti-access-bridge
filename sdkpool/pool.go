@@ -65,6 +65,8 @@ type entry struct {
 	jwt      string
 	lastSeen time.Time
 	lastExp  time.Time
+	ready    bool
+	leases   int
 }
 
 // Pool keeps one OpenZiti SDK context per key.
@@ -124,6 +126,7 @@ func (p *Pool) Acquire(key, jwt string, exp time.Time) (ziti.Context, error) {
 	}
 
 	e.mu.Lock()
+	e.ready = true
 	e.lastSeen = now
 	if exp.After(e.lastExp) {
 		e.lastExp = exp
@@ -200,23 +203,42 @@ func (p *Pool) Run(ctx context.Context) {
 	}
 }
 
-func (p *Pool) reap(now time.Time) {
-	var expired []string
+// Lease keeps a stream's context out of idle eviction until release. It
+// never extends JWT expiry plus grace, nor does it prevent explicit closure.
+// A context evicted between acquisition and lease must not be used.
+func (p *Pool) Lease(key string, ctx ziti.Context) (release func(), ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[key]
+	if e == nil {
+		return nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.ready || e.ctx != ctx {
+		return nil, false
+	}
+	e.leases++
+	return sync.OnceFunc(func() { e.mu.Lock(); defer e.mu.Unlock(); e.leases--; e.lastSeen = time.Now() }), true
+}
 
+func (p *Pool) reap(now time.Time) {
+	// Decide and detach under one lock so a new lease cannot race eviction.
+	var expired = make(map[string]*entry)
 	p.mu.Lock()
 	for key, e := range p.entries {
 		e.mu.Lock()
-		idle := now.After(e.lastSeen.Add(p.opts.IdleWindow))
+		idle := e.leases == 0 && now.After(e.lastSeen.Add(p.opts.IdleWindow))
 		past := now.After(e.lastExp.Add(p.opts.Grace))
-		e.mu.Unlock()
-		if idle || past {
-			expired = append(expired, key)
+		if e.ready && (idle || past) {
+			expired[key] = e
+			delete(p.entries, key)
 		}
+		e.mu.Unlock()
 	}
 	p.mu.Unlock()
-
-	for _, key := range expired {
-		p.evict(key)
+	for key, e := range expired {
+		p.closeEntry(key, e)
 	}
 }
 
@@ -231,6 +253,10 @@ func (p *Pool) evict(key string) {
 		return
 	}
 
+	p.closeEntry(key, e)
+}
+
+func (p *Pool) closeEntry(key string, e *entry) {
 	pfxlog.Logger().WithField("key", key).Debug("closing openziti context")
 	if e.ctx != nil {
 		e.ctx.Close()
