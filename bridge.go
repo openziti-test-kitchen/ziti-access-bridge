@@ -97,6 +97,12 @@ func (b *Bridge) Evict(key string) {
 
 // ServeHTTP implements http.Handler.
 func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b.serve(w, r, "")
+}
+
+// Only the dedicated SSH listener supplies a nonempty service. Both modes
+// verify the assertion and acquire the requester context before any Dial.
+func (b *Bridge) serve(w http.ResponseWriter, r *http.Request, sshService string) {
 	log := pfxlog.Logger().WithFields(logrus.Fields{
 		"host": r.Host,
 		"path": r.URL.Path,
@@ -134,6 +140,33 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		log.WithError(err).Error("openziti context unavailable")
 		http.Error(w, "openziti unavailable", http.StatusBadGateway)
+		return
+	}
+
+	if sshService != "" {
+		release, ok := b.opts.Pool.Lease(key, zctx)
+		if !ok {
+			http.Error(w, "openziti context unavailable", http.StatusBadGateway)
+			return
+		}
+		defer release()
+		if r.Context().Err() != nil {
+			return
+		}
+		// Use the requester's SDK for every upgrade. Never reuse an HTTP transport,
+		// forward request headers to sshd, or fall back to the bridge identity.
+		serveSSHStream(w, r, func() (net.Conn, error) {
+			if !sshVisible(zctx, sshService) {
+				log.WithField("service", sshService).Warn("SSH service unavailable to requester")
+				return nil, errors.New("SSH service unavailable")
+			}
+			conn, err := zctx.DialContextWithOptions(r.Context(), sshService, &ziti.DialOptions{ConnectTimeout: b.opts.DialTimeout})
+			if err != nil {
+				log.WithField("service", sshService).Warn("SSH service dial failed")
+				return nil, err
+			}
+			return conn, nil
+		})
 		return
 	}
 
@@ -255,4 +288,15 @@ func boolString(v bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+// A revocation can immediately remove a service from the SDK cache. On a
+// later upgrade, ask only for the pinned service rather than waiting for
+// the next full refresh. Discovery never replaces authorization at Dial.
+func sshVisible(ctx ziti.Context, name string) bool {
+	if _, ok := ctx.GetService(name); ok {
+		return true
+	}
+	svc, err := ctx.RefreshService(name)
+	return err == nil && svc != nil
 }
